@@ -501,6 +501,8 @@ def import_omp_to_agy(
     agy_dir: Path | None = None,
     _session_path: Path | None = None,
     _db_titles: dict[str, str] | None = None,
+    target_conv_id: str | None = None,
+    preserve_title: str | None = None,
 ) -> dict:
     """Convert an OMP session into an Antigravity conversation DB + summary row."""
     omp_agent_root = ctxbridge.omp_root()
@@ -511,11 +513,14 @@ def import_omp_to_agy(
     timeline = _trim_timeline(raw_timeline, max_messages)
 
     omp_id = meta["id"]
-    conv_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-omp:{omp_id}"))
-    traj_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-traj:{omp_id}"))
+    conv_id = target_conv_id or str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-omp:{omp_id}"))
+    traj_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-traj:{conv_id if target_conv_id else omp_id}"))
 
     title_raw = (meta.get("title") or f"OMP {omp_id[:8]}").strip()
-    title = f"[OMP] {title_raw}" if not title_raw.startswith("[OMP]") else title_raw
+    if preserve_title:
+        title = preserve_title
+    else:
+        title = f"[OMP] {title_raw}" if not title_raw.startswith("[OMP]") else title_raw
 
     if not timeline:
         timeline = [("user", meta["mtime"], f"[Imported OMP Session {omp_id}]", [])]
@@ -562,7 +567,7 @@ def import_omp_to_agy(
     prior_user_prompts: list[str] = []
     images_copied = 0
 
-    con = sqlite3.connect(str(conv_db_path))
+    con = sqlite3.connect(str(conv_db_path), timeout=5.0)
     try:
         con.execute("PRAGMA journal_mode = WAL")
         con.execute("PRAGMA user_version = 1")
@@ -891,6 +896,8 @@ def import_agy_to_omp(
     apply: bool = True,
     omp_dir: Path | None = None,
     agy_dir: Path | None = None,
+    target_omp_id: str | None = None,
+    preserve_title: str | None = None,
 ) -> dict:
     """Convert an Antigravity conversation into a native OMP v3 .jsonl session + history.db entry."""
     old_agy = os.environ.get("CTXBRIDGE_AGY_DIR")
@@ -931,13 +938,16 @@ def import_agy_to_omp(
         timeline = [("user", int(time.time()), f"[Imported Antigravity Session {cid}]", [])]
 
     title_clean = ctxbridge.redact(str(raw_title or f"AGY {cid[:8]}")).strip()
-    title = f"[AGY] {title_clean}" if not title_clean.startswith("[AGY]") else title_clean
+    if preserve_title:
+        title = preserve_title
+    else:
+        title = f"[AGY] {title_clean}" if not title_clean.startswith("[AGY]") else title_clean
 
     parsed_ws = ctxbridge.parse_workspace_uris(workspace_raw)
     cwd_path = ctxbridge.file_uri_to_path(parsed_ws[0]) if parsed_ws else None
     cwd_str = str(cwd_path) if cwd_path else str(ctxbridge.user_home() / "AppData" / "Local" / "Temp")
 
-    omp_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-agy:{cid}"))
+    omp_uuid = target_omp_id or str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-agy:{cid}"))
     slug = _omp_cwd_slug(cwd_str)
     first_ts = timeline[0][1]
     last_ts = timeline[-1][1]
@@ -965,17 +975,43 @@ def import_agy_to_omp(
     now_iso = datetime.fromtimestamp(last_ts, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     created_iso = datetime.fromtimestamp(first_ts, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
+    t_title = title
+    while True:
+        base_slot = (
+            json.dumps(
+                {
+                    "type": "title",
+                    "v": 1,
+                    "title": t_title,
+                    "source": "auto",
+                    "updatedAt": now_iso,
+                    "pad": "",
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            + "\n"
+        )
+        pad_len = 256 - len(base_slot.encode("utf-8"))
+        if pad_len >= 0 or not t_title:
+            break
+        t_title = t_title[:-1]
+
+    title_slot_line = json.dumps(
+        {
+            "type": "title",
+            "v": 1,
+            "title": t_title,
+            "source": "auto",
+            "updatedAt": now_iso,
+            "pad": " " * max(0, pad_len),
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
     lines_out: list[str] = [
-        json.dumps(
-            {
-                "type": "title",
-                "v": 1,
-                "title": title,
-                "source": "auto",
-                "updatedAt": now_iso,
-            },
-            ensure_ascii=False,
-        ),
+        title_slot_line,
         json.dumps(
             {
                 "type": "session",
@@ -987,6 +1023,7 @@ def import_agy_to_omp(
                 "titleSource": "auto",
             },
             ensure_ascii=False,
+            separators=(",", ":"),
         ),
     ]
 
@@ -1038,7 +1075,9 @@ def import_agy_to_omp(
         lines_out.append(json.dumps(entry, ensure_ascii=False))
         parent_id = entry_id
 
-    target_jsonl.write_text("\n".join(lines_out) + "\n", encoding="utf-8")
+    target_jsonl.write_text("\n".join(lines_out) + "\n", encoding="utf-8", newline="\n")
+    if last_ts > 0:
+        os.utime(target_jsonl, (last_ts, last_ts))
 
     # Update OMP history.db cleanly
     history_db_path = omp_agent_root / "history.db"
@@ -1132,17 +1171,206 @@ def import_agy_batch(
     }
 
 
+def _iso_to_epoch(val: object) -> int:
+    if isinstance(val, (int, float)):
+        return int(val)
+    s = str(val or "").strip()
+    if not s:
+        return 0
+    try:
+        return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return 0
+
+
+def sync_bidirectional(
+    limit: int = 20,
+    all_sessions: bool = False,
+    apply: bool = True,
+    omp_dir: Path | None = None,
+    agy_dir: Path | None = None,
+) -> dict:
+    """Timestamp-aware bidirectional sync between OMP and Antigravity.
+
+    For linked pairs (created by prior import in either direction), compares the
+    latest message timestamp and updates whichever side is older without
+    overwriting newer turns. Unlinked sessions are imported to the other side.
+    """
+    omp_root_path = Path(omp_dir) if omp_dir else ctxbridge.omp_root()
+    agy_root_path = Path(agy_dir) if agy_dir else ctxbridge.agy_root()
+
+    old_omp = os.environ.get("CTXBRIDGE_OMP_DIR")
+    old_agy = os.environ.get("CTXBRIDGE_AGY_DIR")
+    if omp_dir is not None:
+        os.environ["CTXBRIDGE_OMP_DIR"] = str(omp_dir)
+    if agy_dir is not None:
+        os.environ["CTXBRIDGE_AGY_DIR"] = str(agy_dir)
+    try:
+        omp_files = ctxbridge.omp_session_files()
+        db_titles = ctxbridge.omp_db_titles()
+        agy_rows_list = ctxbridge.agy_rows()
+    finally:
+        if omp_dir is not None:
+            if old_omp is None:
+                os.environ.pop("CTXBRIDGE_OMP_DIR", None)
+            else:
+                os.environ["CTXBRIDGE_OMP_DIR"] = old_omp
+        if agy_dir is not None:
+            if old_agy is None:
+                os.environ.pop("CTXBRIDGE_AGY_DIR", None)
+            else:
+                os.environ["CTXBRIDGE_AGY_DIR"] = old_agy
+
+    omp_by_id: dict[str, tuple[Path, dict, int, int]] = {}
+    for sf in omp_files:
+        try:
+            meta, tl = _parse_omp_timeline(sf, db_titles=db_titles, omp_agent_root=omp_root_path)
+        except Exception:
+            continue
+        if not tl:
+            continue
+        oid = str(meta["id"])
+        last_ts = max(int(meta["mtime"]), tl[-1][1])
+        omp_by_id[oid] = (sf, meta, last_ts, len(tl))
+
+    agy_by_id: dict[str, tuple[tuple, int, int]] = {}
+    for row in agy_rows_list:
+        cid, raw_title, mtime_str, _steps, _ws, raw_sum = row
+        cid_s = str(cid)
+        tl = _parse_agy_timeline(cid_s, raw_sum, agy_root_path)
+        if not tl:
+            continue
+        last_ts = max(_iso_to_epoch(mtime_str), tl[-1][1])
+        agy_by_id[cid_s] = (row, last_ts, len(tl))
+
+    synced_omp_to_agy: list[dict] = []
+    synced_agy_to_omp: list[dict] = []
+    up_to_date = 0
+    handled_omp: set[str] = set()
+
+    # 1. Process Antigravity sessions (newest first) and their linked OMP counterparts
+    agy_items = sorted(agy_by_id.items(), key=lambda kv: kv[1][1], reverse=True)
+    if not all_sessions:
+        agy_items = agy_items[:limit]
+
+    for cid, (row, agy_ts, agy_turns) in agy_items:
+        raw_title = str(row[1] or "")
+        if raw_title.startswith("[OMP]"):
+            continue
+        mapped_omp = str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-agy:{cid}"))
+        if mapped_omp in omp_by_id:
+            handled_omp.add(mapped_omp)
+            sf, meta, omp_ts, omp_turns = omp_by_id[mapped_omp]
+            if (omp_ts > agy_ts + 2 and omp_turns >= agy_turns) or omp_turns > agy_turns:
+                res = import_omp_to_agy(
+                    ident=mapped_omp,
+                    apply=apply,
+                    agy_dir=agy_root_path,
+                    _session_path=sf,
+                    _db_titles=db_titles,
+                    target_conv_id=cid,
+                    preserve_title=raw_title or None,
+                )
+                res["direction"] = "omp->agy"
+                synced_omp_to_agy.append(res)
+            elif (agy_ts > omp_ts + 2 and agy_turns >= omp_turns) or agy_turns > omp_turns:
+                res = import_agy_to_omp(
+                    ident=cid,
+                    apply=apply,
+                    omp_dir=omp_root_path,
+                    agy_dir=agy_root_path,
+                )
+                res["direction"] = "agy->omp"
+                synced_agy_to_omp.append(res)
+            else:
+                up_to_date += 1
+        elif not raw_title.startswith("[OMP]"):
+            res = import_agy_to_omp(
+                ident=cid,
+                apply=apply,
+                omp_dir=omp_root_path,
+                agy_dir=agy_root_path,
+            )
+            res["direction"] = "agy->omp"
+            synced_agy_to_omp.append(res)
+
+    # 2. Process OMP sessions (newest first) and their linked AGY counterparts
+    omp_items = sorted(omp_by_id.items(), key=lambda kv: kv[1][2], reverse=True)
+    if not all_sessions:
+        omp_items = omp_items[:limit]
+
+    for oid, (sf, meta, omp_ts, omp_turns) in omp_items:
+        if oid in handled_omp:
+            continue
+        omp_title = str(meta.get("title") or "")
+        if omp_title.startswith("[AGY]"):
+            continue
+        mapped_agy = str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-omp:{oid}"))
+        if mapped_agy in agy_by_id:
+            row, agy_ts, agy_turns = agy_by_id[mapped_agy]
+            if (omp_ts > agy_ts + 2 and omp_turns >= agy_turns) or omp_turns > agy_turns:
+                res = import_omp_to_agy(
+                    ident=oid,
+                    apply=apply,
+                    agy_dir=agy_root_path,
+                    _session_path=sf,
+                    _db_titles=db_titles,
+                )
+                res["direction"] = "omp->agy"
+                synced_omp_to_agy.append(res)
+            elif (agy_ts > omp_ts + 2 and agy_turns >= omp_turns) or agy_turns > omp_turns:
+                res = import_agy_to_omp(
+                    ident=mapped_agy,
+                    apply=apply,
+                    omp_dir=omp_root_path,
+                    agy_dir=agy_root_path,
+                    target_omp_id=oid,
+                    preserve_title=omp_title or None,
+                )
+                res["direction"] = "agy->omp"
+                synced_agy_to_omp.append(res)
+            else:
+                up_to_date += 1
+        elif not omp_title.startswith("[AGY]"):
+            res = import_omp_to_agy(
+                ident=oid,
+                apply=apply,
+                agy_dir=agy_root_path,
+                _session_path=sf,
+                _db_titles=db_titles,
+            )
+            res["direction"] = "omp->agy"
+            synced_omp_to_agy.append(res)
+
+    return {
+        "status": "synced" if apply else "dry_run",
+        "omp_to_agy_count": len(synced_omp_to_agy),
+        "agy_to_omp_count": len(synced_agy_to_omp),
+        "up_to_date": up_to_date,
+        "omp_to_agy": synced_omp_to_agy,
+        "agy_to_omp": synced_agy_to_omp,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Two-way native conversation importer (OMP <-> Antigravity)")
     parser.add_argument("--to", choices=["agy", "omp"], default="agy", help="Target harness: 'agy' or 'omp'")
+    parser.add_argument("--sync", action="store_true", help="Timestamp-aware bidirectional sync")
     parser.add_argument("--id", default="latest", help="Source session/conversation ID prefix or 'latest'")
     parser.add_argument("--limit", type=int, default=0, help="Batch-import top N newest non-empty sessions")
     parser.add_argument("--all", action="store_true", help="Batch-import all non-empty sessions")
     parser.add_argument("--max-messages", type=int, default=0, help="Max recent messages for --to agy (0 = full)")
     parser.add_argument("--apply", action="store_true", help="Write DB/JSONL files (default: dry-run)")
+    parser.add_argument("--summary", action="store_true", help="Print concise human-readable summary instead of full JSON")
     args = parser.parse_args()
 
-    if args.to == "omp":
+    if args.sync:
+        res = sync_bidirectional(
+            limit=max(1, args.limit) if args.limit > 0 else 20,
+            all_sessions=args.all,
+            apply=args.apply,
+        )
+    elif args.to == "omp":
         if args.all or args.limit > 0:
             res = import_agy_batch(
                 limit=max(1, args.limit) if args.limit > 0 else 20,
@@ -1162,7 +1390,17 @@ def main() -> int:
         else:
             res = import_omp_to_agy(ident=args.id, max_messages=args.max_messages, apply=args.apply)
 
-    print(json.dumps(res, ensure_ascii=False, indent=2))
+    if args.summary and args.sync:
+        print(
+            f"[{res['status']}] OMP->AGY: {res['omp_to_agy_count']} | "
+            f"AGY->OMP: {res['agy_to_omp_count']} | Guncel: {res['up_to_date']}"
+        )
+        for item in res["omp_to_agy"]:
+            print(f"  + OMP->AGY: {item.get('title', '')} ({item.get('step_count', 0)} adim)")
+        for item in res["agy_to_omp"]:
+            print(f"  + AGY->OMP: {item.get('title', '')} ({item.get('entry_count', 0)} kayit)")
+    else:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
 

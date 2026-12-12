@@ -14,6 +14,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ctxbridge  # noqa: E402
+import ctxbridge_import  # noqa: E402
 import ctxbridge_mcp  # noqa: E402
 
 TINY_PNG = base64.b64decode(
@@ -439,6 +440,44 @@ class McpStdioSubprocessTests(unittest.TestCase):
             self.assertEqual(len(lines[1]["result"]["tools"]), 7)
             sessions = json.loads(lines[2]["result"]["content"][0]["text"])["sessions"]
             self.assertEqual(len(sessions), 2)
+
+    def test_import_agy_to_omp_writes_256_byte_title_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            omp_dir, agy_dir, _ = _make_fixtures(root, home)
+            res = ctxbridge_import.import_agy_to_omp(
+                ident="latest", apply=True, omp_dir=omp_dir, agy_dir=agy_dir
+            )
+            self.assertEqual(res["status"], "imported")
+            jsonl_files = list((omp_dir / "sessions").rglob(f"*_{res['omp_session_id']}.jsonl"))
+            self.assertEqual(len(jsonl_files), 1)
+            first_line = jsonl_files[0].read_bytes().split(b"\n", 1)[0] + b"\n"
+            self.assertEqual(len(first_line), 256)
+            slot = json.loads(first_line.decode("utf-8"))
+            self.assertEqual(slot["type"], "title")
+            self.assertIn("pad", slot)
+
+    def test_sync_bidirectional_updates_newer_side_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            omp_dir, agy_dir, _ = _make_fixtures(root, home)
+            first = ctxbridge_import.sync_bidirectional(
+                all_sessions=True, apply=True, omp_dir=omp_dir, agy_dir=agy_dir
+            )
+            self.assertEqual(first["status"], "synced")
+            self.assertEqual(first["omp_to_agy_count"], 1)
+            self.assertEqual(first["agy_to_omp_count"], 1)
+
+            second = ctxbridge_import.sync_bidirectional(
+                all_sessions=True, apply=True, omp_dir=omp_dir, agy_dir=agy_dir
+            )
+            self.assertEqual(second["omp_to_agy_count"], 0)
+            self.assertEqual(second["agy_to_omp_count"], 0)
+            self.assertEqual(second["up_to_date"], 2)
 
 
 if __name__ == "__main__":
