@@ -494,6 +494,53 @@ def _trim_timeline(timeline: list, max_messages: int) -> list:
     return kept_tail
 
 
+def _strip_prefix(title: str) -> str:
+    t = str(title or "").strip()
+    while t.startswith("[OMP]") or t.startswith("[AGY]"):
+        t = t[5:].strip()
+    return t
+
+
+def _imported_omp_ids_from_agy(agy_dir: Path | None = None) -> set[str]:
+    old_agy = os.environ.get("CTXBRIDGE_AGY_DIR")
+    if agy_dir is not None:
+        os.environ["CTXBRIDGE_AGY_DIR"] = str(agy_dir)
+    try:
+        rows = ctxbridge.agy_rows()
+    except Exception:
+        rows = []
+    finally:
+        if agy_dir is not None:
+            if old_agy is None:
+                os.environ.pop("CTXBRIDGE_AGY_DIR", None)
+            else:
+                os.environ["CTXBRIDGE_AGY_DIR"] = old_agy
+    return {str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-agy:{r[0]}")) for r in rows}
+
+
+def _imported_agy_ids_from_omp(omp_dir: Path | None = None) -> set[str]:
+    old_omp = os.environ.get("CTXBRIDGE_OMP_DIR")
+    if omp_dir is not None:
+        os.environ["CTXBRIDGE_OMP_DIR"] = str(omp_dir)
+    try:
+        files = ctxbridge.omp_session_files()
+    except Exception:
+        files = []
+    finally:
+        if omp_dir is not None:
+            if old_omp is None:
+                os.environ.pop("CTXBRIDGE_OMP_DIR", None)
+            else:
+                os.environ["CTXBRIDGE_OMP_DIR"] = old_omp
+    ids: set[str] = set()
+    for f in files:
+        stem = f.stem
+        sid = stem.split("_", 1)[1] if "_" in stem else stem
+        if sid:
+            ids.add(str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-omp:{sid}")))
+    return ids
+
+
 def import_omp_to_agy(
     ident: str = "latest",
     max_messages: int = 0,
@@ -516,11 +563,8 @@ def import_omp_to_agy(
     conv_id = target_conv_id or str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-omp:{omp_id}"))
     traj_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-traj:{conv_id if target_conv_id else omp_id}"))
 
-    title_raw = (meta.get("title") or f"OMP {omp_id[:8]}").strip()
-    if preserve_title:
-        title = preserve_title
-    else:
-        title = f"[OMP] {title_raw}" if not title_raw.startswith("[OMP]") else title_raw
+    title_raw = _strip_prefix(meta.get("title") or f"OMP {omp_id[:8]}")
+    title = _strip_prefix(preserve_title) if preserve_title else (title_raw or f"OMP {omp_id[:8]}")
 
     if not timeline:
         timeline = [("user", meta["mtime"], f"[Imported OMP Session {omp_id}]", [])]
@@ -761,10 +805,11 @@ def import_omp_batch(
     apply: bool = True,
     agy_dir: Path | None = None,
 ) -> dict:
-    """Import multiple recent OMP sessions (skipping empty or [AGY]-prefixed ones)."""
+    """Import multiple recent OMP sessions (skipping empty or already-bridged AGY copies)."""
     omp_agent_root = ctxbridge.omp_root()
     files = sorted(ctxbridge.omp_session_files(), key=lambda p: p.stat().st_mtime, reverse=True)
     db_titles = ctxbridge.omp_db_titles()
+    bridged_omp_ids = _imported_omp_ids_from_agy(agy_dir)
 
     imported: list[dict] = []
     skipped = 0
@@ -773,7 +818,7 @@ def import_omp_batch(
         if not all_sessions and len(imported) >= limit:
             break
         meta, timeline = _parse_omp_timeline(f, db_titles=db_titles, omp_agent_root=omp_agent_root)
-        if not timeline or str(meta.get("title") or "").startswith("[AGY]"):
+        if not timeline or str(meta.get("id") or "") in bridged_omp_ids or str(meta.get("title") or "").startswith("[AGY]"):
             skipped += 1
             continue
         res = import_omp_to_agy(
@@ -937,11 +982,8 @@ def import_agy_to_omp(
     if not timeline:
         timeline = [("user", int(time.time()), f"[Imported Antigravity Session {cid}]", [])]
 
-    title_clean = ctxbridge.redact(str(raw_title or f"AGY {cid[:8]}")).strip()
-    if preserve_title:
-        title = preserve_title
-    else:
-        title = f"[AGY] {title_clean}" if not title_clean.startswith("[AGY]") else title_clean
+    title_clean = _strip_prefix(ctxbridge.redact(str(raw_title or f"AGY {cid[:8]}")))
+    title = _strip_prefix(preserve_title) if preserve_title else (title_clean or f"AGY {cid[:8]}")
 
     parsed_ws = ctxbridge.parse_workspace_uris(workspace_raw)
     cwd_path = ctxbridge.file_uri_to_path(parsed_ws[0]) if parsed_ws else None
@@ -1146,6 +1188,7 @@ def import_agy_batch(
                 os.environ["CTXBRIDGE_AGY_DIR"] = old_agy
 
     agy_root_path = Path(agy_dir) if agy_dir else ctxbridge.agy_root()
+    bridged_agy_ids = _imported_agy_ids_from_omp(omp_dir)
     imported: list[dict] = []
     skipped = 0
 
@@ -1153,7 +1196,7 @@ def import_agy_batch(
         if not all_sessions and len(imported) >= limit:
             break
         cid, raw_title, _mt, _st, _ws, raw_sum = row
-        if str(raw_title or "").startswith("[OMP]"):
+        if str(cid) in bridged_agy_ids or str(raw_title or "").startswith("[OMP]"):
             skipped += 1
             continue
         timeline = _parse_agy_timeline(str(cid), raw_sum, agy_root_path)
@@ -1247,6 +1290,8 @@ def sync_bidirectional(
     synced_agy_to_omp: list[dict] = []
     up_to_date = 0
     handled_omp: set[str] = set()
+    imported_agy_ids = {str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-omp:{oid}")) for oid in omp_by_id}
+    imported_omp_ids = {str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-agy:{cid}")) for cid in agy_by_id}
 
     # 1. Process Antigravity sessions (newest first) and their linked OMP counterparts
     agy_items = sorted(agy_by_id.items(), key=lambda kv: kv[1][1], reverse=True)
@@ -1255,7 +1300,7 @@ def sync_bidirectional(
 
     for cid, (row, agy_ts, agy_turns) in agy_items:
         raw_title = str(row[1] or "")
-        if raw_title.startswith("[OMP]"):
+        if cid in imported_agy_ids or raw_title.startswith("[OMP]"):
             continue
         mapped_omp = str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-agy:{cid}"))
         if mapped_omp in omp_by_id:
@@ -1300,7 +1345,7 @@ def sync_bidirectional(
         omp_items = omp_items[:limit]
 
     for oid, (sf, meta, omp_ts, omp_turns) in omp_items:
-        if oid in handled_omp:
+        if oid in handled_omp or oid in imported_omp_ids:
             continue
         omp_title = str(meta.get("title") or "")
         if omp_title.startswith("[AGY]"):

@@ -323,7 +323,8 @@ class McpUnitTests(unittest.TestCase):
         row = scon.execute("SELECT title, step_count, raw_summary FROM conversation_summaries WHERE conversation_id=?", (cid,)).fetchone()
         scon.close()
         self.assertIsNotNone(row)
-        self.assertTrue(row[0].startswith("[OMP]"))
+        self.assertFalse(row[0].startswith("[OMP]"))
+        self.assertTrue(len(row[0]) > 0)
         self.assertEqual(row[1], len(steps))
         self.assertIsInstance(row[2], bytes)
         self.assertGreater(len(row[2]), 30)
@@ -366,7 +367,8 @@ class McpUnitTests(unittest.TestCase):
         self.assertEqual(len(jsonl_files), 1)
         entries = [json.loads(x) for x in jsonl_files[0].read_text(encoding="utf-8").splitlines() if x.strip()]
         self.assertEqual(entries[0]["type"], "title")
-        self.assertTrue(entries[0]["title"].startswith("[AGY]"))
+        self.assertFalse(entries[0]["title"].startswith("[AGY]"))
+        self.assertTrue(len(entries[0]["title"]) > 0)
         self.assertEqual(entries[1]["type"], "session")
         self.assertEqual(entries[2]["type"], "message")
         self.assertEqual(entries[2]["message"]["role"], "user")
@@ -385,7 +387,8 @@ class McpUnitTests(unittest.TestCase):
         trow = hcon.execute("SELECT title FROM session_titles WHERE session_id=?", (omp_sid,)).fetchone()
         hcon.close()
         self.assertIsNotNone(trow)
-        self.assertTrue(trow[0].startswith("[AGY]"))
+        self.assertFalse(trow[0].startswith("[AGY]"))
+        self.assertTrue(len(trow[0]) > 0)
 
         # Verify ping-pong prevention: batch import_omp_to_agy skips [AGY] sessions
         batch_back = ctxbridge_mcp.handle_request(
