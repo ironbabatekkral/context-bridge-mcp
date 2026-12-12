@@ -502,19 +502,15 @@ def _strip_prefix(title: str) -> str:
 
 
 def _imported_omp_ids_from_agy(agy_dir: Path | None = None) -> set[str]:
-    old_agy = os.environ.get("CTXBRIDGE_AGY_DIR")
-    if agy_dir is not None:
-        os.environ["CTXBRIDGE_AGY_DIR"] = str(agy_dir)
+    root = Path(agy_dir) if agy_dir else ctxbridge.agy_root()
+    spath = root / "conversation_summaries.db"
+    if not spath.is_file():
+        return set()
     try:
-        rows = ctxbridge.agy_rows()
+        with ctxbridge.ro_db(spath) as con:
+            rows = con.execute("SELECT conversation_id FROM conversation_summaries").fetchall()
     except Exception:
-        rows = []
-    finally:
-        if agy_dir is not None:
-            if old_agy is None:
-                os.environ.pop("CTXBRIDGE_AGY_DIR", None)
-            else:
-                os.environ["CTXBRIDGE_AGY_DIR"] = old_agy
+        return set()
     return {str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-agy:{r[0]}")) for r in rows}
 
 
@@ -1291,7 +1287,9 @@ def sync_bidirectional(
     up_to_date = 0
     handled_omp: set[str] = set()
     imported_agy_ids = {str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-omp:{oid}")) for oid in omp_by_id}
-    imported_omp_ids = {str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-agy:{cid}")) for cid in agy_by_id}
+    imported_omp_ids = _imported_omp_ids_from_agy(agy_root_path) | {
+        str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-agy:{cid}")) for cid in agy_by_id
+    }
 
     # 1. Process Antigravity sessions (newest first) and their linked OMP counterparts
     agy_items = sorted(agy_by_id.items(), key=lambda kv: kv[1][1], reverse=True)

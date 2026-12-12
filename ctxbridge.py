@@ -380,11 +380,20 @@ def export_omp(ident: str, budget: int) -> tuple:
 def agy_rows(limit=None):
     if not agy_summaries_path().is_file():
         raise NotFound(f"antigravity özet veritabanı yok: {agy_summaries_path()}")
-    sql = (
-        "SELECT conversation_id, title, last_modified_time, step_count, workspace_uris, raw_summary "
-        "FROM conversation_summaries ORDER BY last_modified_time DESC"
-    )
     with ro_db(agy_summaries_path()) as con:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
+        where_parts: list[str] = []
+        if "nesting_depth" in cols:
+            where_parts.append("coalesce(nesting_depth, 0) = 0")
+        if "parent_conversation_id" in cols:
+            where_parts.append("coalesce(parent_conversation_id, '') = ''")
+        if "project_id" in cols:
+            where_parts.append("coalesce(project_id, '') != 'default-cli-project'")
+        where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        sql = (
+            "SELECT conversation_id, title, last_modified_time, step_count, workspace_uris, raw_summary "
+            f"FROM conversation_summaries{where_sql} ORDER BY last_modified_time DESC"
+        )
         rows = con.execute(sql).fetchall()
     return rows[:limit] if limit is not None else rows
 
