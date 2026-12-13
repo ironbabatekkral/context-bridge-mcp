@@ -489,13 +489,14 @@ class McpStdioSubprocessTests(unittest.TestCase):
             rows = [
                 {"type": "session", "version": 3, "id": "deadbeef-1111-2222-3333-444455556666", "timestamp": "2026-12-13T10:00:00.000Z", "cwd": str(root)},
                 {"type": "message", "id": "u1", "parentId": None, "timestamp": "2026-12-13T10:00:01.000Z", "message": {"role": "user", "content": [{"type": "text", "text": "fix app.py"}]}},
-                {"type": "message", "id": "a1", "parentId": "u1", "timestamp": "2026-12-13T10:00:05.000Z", "message": {"role": "assistant", "stopReason": "aborted", "content": [{"type": "toolCall", "id": "t1", "name": "edit", "intent": "Patch bug in app.py", "arguments": {"path": "app.py"}}]}},
+                {"type": "message", "id": "a0", "parentId": "u1", "timestamp": "2026-12-13T10:00:03.000Z", "message": {"role": "assistant", "stopReason": "toolUse", "content": [{"type": "toolCall", "id": "t0", "name": "read", "intent": "Read app.py", "arguments": {"path": "app.py"}}]}},
+                {"type": "message", "id": "a1", "parentId": "a0", "timestamp": "2026-12-13T10:00:05.000Z", "message": {"role": "assistant", "stopReason": "aborted", "content": [{"type": "toolCall", "id": "t1", "name": "edit", "intent": "Patch bug in app.py", "arguments": {"path": "app.py"}}]}},
             ]
             omp_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
             _meta, tl = ctxbridge_import._parse_omp_timeline(omp_file, db_titles={}, omp_agent_root=root)
             self.assertEqual(len(tl), 2)
             self.assertEqual(tl[1][0], "assistant")
-            self.assertIn("interrupted", tl[1][2])
+            self.assertEqual(tl[1][2].count("interrupted"), 1)
             self.assertIn("app.py", tl[1][2])
 
 

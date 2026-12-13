@@ -396,10 +396,10 @@ def _extract_images_from_content(content, omp_agent_root: Path) -> list[tuple[by
 LOOP_TITLE_RE = re.compile(r"^AGY [0-9a-f]{8}$", re.IGNORECASE)
 
 
-def _extract_tool_summary(content: object, stop_reason: str = "") -> str:
-    """Summarize toolCall/tool_use blocks so unfinished/interrupted OMP turns are preserved."""
+def _extract_tool_lines(content: object) -> list[str]:
+    """Extract concise toolCall/tool_use action lines from an assistant message."""
     if not isinstance(content, list):
-        return ""
+        return []
     lines: list[str] = []
     for block in content:
         if not isinstance(block, dict):
@@ -420,10 +420,16 @@ def _extract_tool_summary(content: object, stop_reason: str = "") -> str:
         if intent and hint and hint not in intent:
             detail = f"{intent} ({hint})"
         lines.append(f"- [{name}] {detail}" if detail else f"- [{name}]")
+    return lines
+
+
+def _format_pending_tools(lines: list[str], interrupted: bool) -> str:
     if not lines:
         return ""
-    header = "[OMP tool actions — interrupted]" if stop_reason in ("aborted", "error", "length") else "[OMP tool actions]"
-    return header + "\n" + "\n".join(lines[:12])
+    header = "[OMP — yarım kalan adımlar (interrupted)]" if interrupted else "[OMP — ara adımlar]"
+    tail = lines[-15:]
+    prefix = f"... ({len(lines) - len(tail)} önceki adım gizlendi)\n" if len(lines) > len(tail) else ""
+    return f"{header}\n{prefix}" + "\n".join(tail)
 
 
 def _parse_omp_timeline(
@@ -443,6 +449,23 @@ def _parse_omp_timeline(
     title = ""
     created_sec: int | None = None
     timeline: list[tuple[str, int, str, list[tuple[bytes, str]]]] = []
+    pending_tools: list[str] = []
+    pending_tools_ts: int = mtime
+    pending_interrupted = False
+
+    def _flush_pending_tools() -> None:
+        nonlocal pending_tools, pending_interrupted
+        if not pending_tools:
+            return
+        summary = _cap_text(ctxbridge.redact(_format_pending_tools(pending_tools, pending_interrupted)))
+        if timeline and timeline[-1][0] == "assistant":
+            pk, _pts, pt, pimgs = timeline[-1]
+            joined = "\n\n".join(x for x in (pt, summary) if x)
+            timeline[-1] = (pk, pending_tools_ts, _cap_text(joined), pimgs)
+        else:
+            timeline.append(("assistant", pending_tools_ts, summary, []))
+        pending_tools = []
+        pending_interrupted = False
 
     for obj in ctxbridge.read_jsonl(path):
         if not isinstance(obj, dict):
@@ -460,6 +483,7 @@ def _parse_omp_timeline(
         elif typ in ("title", "title_change") and obj.get("title"):
             title = str(obj["title"])
         elif typ in ("compaction", "branch_summary"):
+            _flush_pending_tools()
             summary_raw = obj.get("summary")
             if isinstance(summary_raw, str) and summary_raw.strip():
                 red = _cap_text(ctxbridge.redact(summary_raw.strip()))
@@ -481,20 +505,31 @@ def _parse_omp_timeline(
                 continue
             raw_text = ctxbridge.omp_text(msg.get("content")).strip()
             imgs = _extract_images_from_content(msg.get("content"), omp_agent_root)
-            if not raw_text and role == "assistant":
-                raw_text = _extract_tool_summary(msg.get("content"), str(msg.get("stopReason") or ""))
+            if role == "assistant" and not raw_text and not imgs:
+                tlines = _extract_tool_lines(msg.get("content"))
+                if tlines:
+                    pending_tools.extend(tlines)
+                    pending_tools_ts = msg_ts
+                    if str(msg.get("stopReason") or "") in ("aborted", "error", "length"):
+                        pending_interrupted = True
+                continue
             if not raw_text and not imgs:
                 continue
             red = _cap_text(ctxbridge.redact(raw_text)) if raw_text else ""
             if role == "user":
+                _flush_pending_tools()
                 timeline.append(("user", msg_ts, red or "[Image]", imgs))
             else:
+                pending_tools = []
+                pending_interrupted = False
                 if timeline and timeline[-1][0] == "assistant":
                     pk, _pts, pt, pimgs = timeline[-1]
                     joined = "\n\n".join(x for x in (pt, red) if x)
                     timeline[-1] = (pk, msg_ts, _cap_text(joined), pimgs + imgs)
                 else:
                     timeline.append(("assistant", msg_ts, red, imgs))
+
+    _flush_pending_tools()
 
     if db_titles is None:
         db_titles = ctxbridge.omp_db_titles()
