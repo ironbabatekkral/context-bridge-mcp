@@ -393,6 +393,39 @@ def _extract_images_from_content(content, omp_agent_root: Path) -> list[tuple[by
     return out
 
 
+LOOP_TITLE_RE = re.compile(r"^AGY [0-9a-f]{8}$", re.IGNORECASE)
+
+
+def _extract_tool_summary(content: object, stop_reason: str = "") -> str:
+    """Summarize toolCall/tool_use blocks so unfinished/interrupted OMP turns are preserved."""
+    if not isinstance(content, list):
+        return ""
+    lines: list[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") not in ("toolCall", "tool_use"):
+            continue
+        name = str(block.get("name") or "tool")
+        intent = str(block.get("intent") or "").strip()
+        args = block.get("arguments") or block.get("input") or {}
+        hint = ""
+        if isinstance(args, dict):
+            for key in ("path", "filePath", "file", "command", "cmd", "query", "pattern"):
+                val = args.get(key)
+                if val:
+                    hint = " ".join(str(val).split())[:100]
+                    break
+        detail = intent or hint
+        if intent and hint and hint not in intent:
+            detail = f"{intent} ({hint})"
+        lines.append(f"- [{name}] {detail}" if detail else f"- [{name}]")
+    if not lines:
+        return ""
+    header = "[OMP tool actions — interrupted]" if stop_reason in ("aborted", "error", "length") else "[OMP tool actions]"
+    return header + "\n" + "\n".join(lines[:12])
+
+
 def _parse_omp_timeline(
     path: Path,
     db_titles: dict[str, str] | None = None,
@@ -448,6 +481,8 @@ def _parse_omp_timeline(
                 continue
             raw_text = ctxbridge.omp_text(msg.get("content")).strip()
             imgs = _extract_images_from_content(msg.get("content"), omp_agent_root)
+            if not raw_text and role == "assistant":
+                raw_text = _extract_tool_summary(msg.get("content"), str(msg.get("stopReason") or ""))
             if not raw_text and not imgs:
                 continue
             red = _cap_text(ctxbridge.redact(raw_text)) if raw_text else ""
@@ -814,7 +849,8 @@ def import_omp_batch(
         if not all_sessions and len(imported) >= limit:
             break
         meta, timeline = _parse_omp_timeline(f, db_titles=db_titles, omp_agent_root=omp_agent_root)
-        if not timeline or str(meta.get("id") or "") in bridged_omp_ids or str(meta.get("title") or "").startswith("[AGY]"):
+        m_title = str(meta.get("title") or "")
+        if not timeline or str(meta.get("id") or "") in bridged_omp_ids or m_title.startswith("[AGY]") or LOOP_TITLE_RE.match(m_title):
             skipped += 1
             continue
         res = import_omp_to_agy(
@@ -1298,7 +1334,7 @@ def sync_bidirectional(
 
     for cid, (row, agy_ts, agy_turns) in agy_items:
         raw_title = str(row[1] or "")
-        if cid in imported_agy_ids or raw_title.startswith("[OMP]"):
+        if cid in imported_agy_ids or raw_title.startswith("[OMP]") or LOOP_TITLE_RE.match(raw_title):
             continue
         mapped_omp = str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-agy:{cid}"))
         if mapped_omp in omp_by_id:
@@ -1346,7 +1382,7 @@ def sync_bidirectional(
         if oid in handled_omp or oid in imported_omp_ids:
             continue
         omp_title = str(meta.get("title") or "")
-        if omp_title.startswith("[AGY]"):
+        if omp_title.startswith("[AGY]") or LOOP_TITLE_RE.match(omp_title):
             continue
         mapped_agy = str(uuid.uuid5(uuid.NAMESPACE_URL, f"ctxbridge-omp:{oid}"))
         if mapped_agy in agy_by_id:
